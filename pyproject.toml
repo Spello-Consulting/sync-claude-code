@@ -1,6 +1,6 @@
 [project]
 name = "sync-claude-code"
-version = "1.0.0"
+version = "1.1.0"
 description = "Mirror the Claude desktop app's Code-tab sidebar between Macs, alongside claude-sync"
 requires-python = ">=3.13"
 service_name="sync-claude-code"

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 SESSION_ID_RE = re.compile(r"^local_[0-9a-fA-F-]{36}$")
+ACCOUNT_KEY_RE = re.compile(r"^[0-9A-Za-z_-]+/[0-9A-Za-z_-]+$")
 ARCHIVE_IDX_NAME = "archived-sessions.idx"
 
 
@@ -124,6 +125,18 @@ def match_index_dir(account_id: str, org_id: str, candidates: list[IndexDir]) ->
     if len(by_org) == 1:
         return by_org[0]
     return None
+
+
+def is_valid_account_key(key: object) -> bool:
+    """Check that a value has the ``<accountId>/<orgId>`` form.
+
+    Args:
+        key: The value to check.
+
+    Returns:
+        True if it is two plain path segments separated by one slash.
+    """
+    return isinstance(key, str) and ACCOUNT_KEY_RE.match(key) is not None
 
 
 def is_valid_session_id(session_id: object) -> bool:

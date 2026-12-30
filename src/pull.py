@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import sidebar
+from account import reset_account_fields
 from apply import apply_plan, backup, write_epitaxy_prefs
 from export import MANIFEST_NAME, SESSIONS_SUBDIR, SIDEBAR_NAME, load_epitaxy_prefs
 from forge import forge_orphans
@@ -33,6 +34,10 @@ class PullError(RuntimeError):
     """Raised when there is nothing usable to pull."""
 
 
+class NotStagedError(PullError):
+    """Raised when the wanted source isn't in the staging folder."""
+
+
 @dataclass
 class PullOptions:
     """Switches for ``pull``.
@@ -42,12 +47,42 @@ class PullOptions:
         mirror: Delete target-only sessions.
         sync_sidebar: Merge sidebar sections, pins and stars.
         forge_orphans: Invent records for transcripts that have none.
+        from_account: Staged ``<accountId>/<orgId>`` to copy to another account.
+        to_account: This machine's ``<accountId>/<orgId>`` to copy it into. Set
+            together with ``from_account``, or not at all.
+        only: Session IDs to limit a cross-account pull to; empty means all.
     """
 
     dry_run: bool = False
     mirror: bool = False
     sync_sidebar: bool = True
     forge_orphans: bool = False
+    from_account: str | None = None
+    to_account: str | None = None
+    only: frozenset[str] = frozenset()
+
+    @property
+    def cross_account(self) -> bool:
+        """Whether this pull copies sessions to a different account."""
+        return self.from_account is not None or self.to_account is not None
+
+    def problem(self) -> str | None:
+        """Find a combination of switches that isn't allowed.
+
+        Returns:
+            What's wrong, or None if the switches are consistent.
+        """
+        if not self.cross_account:
+            return "--only needs --from-account and --to-account" if self.only else None
+        if self.from_account is None or self.to_account is None:
+            return "--from-account and --to-account must be given together"
+        if self.from_account == self.to_account:
+            return "--from-account and --to-account are the same"
+        if self.mirror:
+            return "--mirror can't be used with --from-account and --to-account"
+        if self.forge_orphans:
+            return "--forge-orphans can't be used with --from-account and --to-account"
+        return None
 
 
 @dataclass
@@ -64,6 +99,11 @@ class Staged:
     contents: IndexContents
     sidebar: dict[str, Any] | None
 
+    @property
+    def key(self) -> str:
+        """The source's ``<accountId>/<orgId>``."""
+        return f"{self.manifest.get('accountId')}/{self.manifest.get('orgId')}"
+
 
 @dataclass
 class IndexResult:
@@ -75,6 +115,10 @@ class IndexResult:
         plan: The merge plan.
         forged: IDs of forged records.
         missing_cwds: Written sessions whose working directory doesn't exist here.
+        reset_fields: For a cross-account pull, the account-bound fields reset in
+            each written session that had any.
+        source_account_cwds: For a cross-account pull, written sessions whose working
+            directory is inside a folder named after the source account.
     """
 
     target: IndexDir
@@ -82,6 +126,8 @@ class IndexResult:
     plan: MergePlan
     forged: list[str] = field(default_factory=list)
     missing_cwds: list[str] = field(default_factory=list)
+    reset_fields: dict[str, list[str]] = field(default_factory=dict)
+    source_account_cwds: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -195,6 +241,141 @@ def _add_forged(paths: AppPaths, plan: MergePlan, target: dict[str, Record]) -> 
     return added
 
 
+def _select_accounts(options: PullOptions, staged_list: list[Staged], targets: list[IndexDir]) -> tuple[Staged, IndexDir]:
+    """Find the exact source and target named for a cross-account pull.
+
+    Args:
+        options: Pull switches, with both accounts set.
+        staged_list: The staged index folders.
+        targets: The index folders on this machine.
+
+    Returns:
+        The staged source and the target folder.
+
+    Raises:
+        NotStagedError: If the source isn't staged.
+        PullError: If the target doesn't exist here.
+    """
+    staged = next((s for s in staged_list if s.key == options.from_account), None)
+    if staged is None:
+        msg = f"{options.from_account} isn't staged. Staged: {', '.join(s.key for s in staged_list)}"
+        raise NotStagedError(msg)
+    target = next((t for t in targets if t.key == options.to_account), None)
+    if target is None:
+        msg = (
+            f"No index folder on this machine for {options.to_account}. Sign in to that account in Claude.app and start a Code session "
+            f"to create it. Found: {', '.join(t.key for t in targets) or 'none'}"
+        )
+        raise PullError(msg)
+    return staged, target
+
+
+def _keep_only(staged: Staged, only: frozenset[str]) -> None:
+    """Drop every staged session that wasn't asked for, in place.
+
+    Args:
+        staged: The staged folder.
+        only: The session IDs to keep.
+
+    Raises:
+        PullError: If any of them isn't staged.
+    """
+    unknown = sorted(only - set(staged.contents.records))
+    if unknown:
+        msg = f"Not staged for {staged.key}: {', '.join(unknown)}"
+        raise PullError(msg)
+    staged.contents.records = {sid: rec for sid, rec in staged.contents.records.items() if sid in only}
+    staged.contents.archived = [sid for sid in staged.contents.archived if sid in only]
+
+
+def _reset_accounts(staged: Staged) -> dict[str, list[str]]:
+    """Reset the account-bound fields of every staged record, in place.
+
+    Args:
+        staged: The staged folder.
+
+    Returns:
+        The names of the fields reset, for each session that had any.
+    """
+    reset: dict[str, list[str]] = {}
+    for sid, rec in staged.contents.records.items():
+        staged.contents.records[sid], fields = reset_account_fields(rec)
+        if fields:
+            reset[sid] = fields
+    return reset
+
+
+def _other_account_sessions(target: IndexDir, targets: list[IndexDir]) -> set[str]:
+    """Collect the sessions of every other account on this machine.
+
+    Pins and stars are stored in one list for all accounts, so these have to be
+    kept when a cross-account pull merges the sidebar.
+
+    Args:
+        target: The folder being written.
+        targets: Every index folder on this machine.
+
+    Returns:
+        The session IDs in the other folders.
+    """
+    return {f.stem for t in targets if t.key != target.key for f in t.path.glob("local_*.json")}
+
+
+def _pair_accounts(options: PullOptions, staged_list: list[Staged], targets: list[IndexDir]) -> list[tuple[Staged, IndexDir | None]]:
+    """Decide which staged folder goes into which folder on this machine.
+
+    Args:
+        options: Pull switches.
+        staged_list: The staged index folders.
+        targets: The index folders on this machine.
+
+    Returns:
+        Each source to process with its target, or None where nothing matches.
+    """
+    if not options.cross_account:
+        return [(s, match_index_dir(str(s.manifest.get("accountId")), str(s.manifest.get("orgId")), targets)) for s in staged_list]
+    staged, target = _select_accounts(options, staged_list, targets)
+    if options.only:
+        _keep_only(staged, options.only)
+    return [(staged, target)]
+
+
+def _plan_index(paths: AppPaths, options: PullOptions, staged: Staged, target: IndexDir, transcripts: set[str]) -> tuple[IndexResult, list[str]]:
+    """Work out the changes to one index folder.
+
+    Args:
+        paths: Resolved locations.
+        options: Pull switches.
+        staged: The source, with home paths already remapped.
+        target: The folder to merge into.
+        transcripts: IDs of transcripts present on this machine.
+
+    Returns:
+        The result for the folder, and any warnings.
+    """
+    reset = _reset_accounts(staged) if options.cross_account else {}
+    current = read_index_dir(target.path)
+    plan = merge(
+        staged.contents.records,
+        staged.contents.archived,
+        current.records,
+        current.archived,
+        transcripts,
+        mirror=options.mirror,
+    )
+    result = IndexResult(target=target, staged=staged, plan=plan)
+    if options.forge_orphans:
+        result.forged = _add_forged(paths, plan, current.records)
+    result.missing_cwds = sorted(
+        sid for sid, rec in plan.writes.items() if isinstance(rec.get("cwd"), str) and not Path(rec["cwd"]).exists()
+    )
+    if options.cross_account:
+        result.reset_fields = {sid: fields for sid, fields in reset.items() if sid in plan.writes}
+        source_id = str(staged.manifest.get("accountId"))
+        result.source_account_cwds = sorted(sid for sid, rec in plan.writes.items() if source_id in Path(str(rec.get("cwd"))).parts)
+    return result, [f"{target.key}: {w}" for w in current.warnings]
+
+
 def plan_pull(paths: AppPaths, options: PullOptions, home: str | None = None) -> tuple[PullReport, dict[str, Any] | None]:
     """Work out everything ``pull`` would change, without writing.
 
@@ -207,55 +388,46 @@ def plan_pull(paths: AppPaths, options: PullOptions, home: str | None = None) ->
         The report, and the new ``epitaxyPrefs`` if the sidebar changes.
 
     Raises:
-        PullError: If nothing is staged.
+        NotStagedError: If nothing is staged, or not the account asked for.
+        PullError: If the options conflict, or a named account or session isn't found.
     """
+    problem = options.problem()
+    if problem is not None:
+        raise PullError(problem)
     report = PullReport()
     staged_list, warnings = load_staged(paths.staging_dir)
     report.warnings.extend(warnings)
     if not staged_list:
         msg = f"Nothing staged in {paths.staging_dir}. Run 'push' on the source machine first, then make sure claude-sync has pulled."
-        raise PullError(msg)
+        raise NotStagedError(msg)
 
     targets = find_index_dirs(paths.sessions_root)
     transcripts = transcript_ids(paths.projects_dir, paths.staging_dir)
-    prefs = load_epitaxy_prefs(paths.desktop_config) if options.sync_sidebar else None
+    # A few chosen sessions shouldn't bring the whole sidebar layout with them.
+    sync_sidebar = options.sync_sidebar and not options.only
+    prefs = load_epitaxy_prefs(paths.desktop_config) if sync_sidebar else None
     new_prefs = prefs
     my_home = home or str(Path.home())
 
-    for staged in staged_list:
-        target = match_index_dir(str(staged.manifest.get("accountId")), str(staged.manifest.get("orgId")), targets)
+    for staged, target in _pair_accounts(options, staged_list, targets):
         if target is None:
             report.warnings.append(
-                f"No index folder on this machine matches {staged.manifest.get('accountId')}/{staged.manifest.get('orgId')}; "
+                f"No index folder on this machine matches {staged.key}; "
                 "open Claude.app once while signed in to the same account, then retry."
             )
             continue
         _remap(staged, my_home)
-        current = read_index_dir(target.path)
-        report.warnings.extend(f"{target.key}: {w}" for w in current.warnings)
-        plan = merge(
-            staged.contents.records,
-            staged.contents.archived,
-            current.records,
-            current.archived,
-            transcripts,
-            mirror=options.mirror,
-        )
-        result = IndexResult(target=target, staged=staged, plan=plan)
-
-        if options.forge_orphans:
-            result.forged = _add_forged(paths, plan, current.records)
-
-        result.missing_cwds = sorted(
-            sid for sid, rec in plan.writes.items() if isinstance(rec.get("cwd"), str) and not Path(rec["cwd"]).exists()
-        )
+        result, warnings = _plan_index(paths, options, staged, target, transcripts)
+        report.warnings.extend(warnings)
         report.results.append(result)
 
         if new_prefs is not None and staged.sidebar is not None:
-            keep_ids = set(plan.kept_target_only) | set(result.forged)
+            keep_ids = set(result.plan.kept_target_only) | set(result.forged)
+            if options.cross_account:
+                keep_ids |= _other_account_sessions(target, targets)
             new_prefs = sidebar.merge(staged.sidebar, new_prefs, target.key, keep_ids)
 
-    if options.sync_sidebar and prefs is None:
+    if sync_sidebar and prefs is None:
         report.warnings.append(f"Couldn't read {paths.desktop_config}; sidebar sections and pins not merged")
     report.sidebar_changed = new_prefs is not None and new_prefs != prefs
     return report, (new_prefs if report.sidebar_changed else None)

@@ -42,7 +42,7 @@ The manifest, not the folder listing, decides what's staged. claude-sync never d
 
 ## Requirements
 
-- macOS, with the Claude desktop app run at least once on each Mac while signed in to the same account
+- macOS, with the Claude desktop app run at least once on each Mac while signed in to the same account (or see [Moving to a different account](#moving-to-a-different-account))
 - Python 3.13+ and [uv](https://github.com/astral-sh/uv)
 - [claude-sync](https://github.com/tawanorg/claude-sync) set up on both Macs
 
@@ -66,6 +66,7 @@ No claude-sync configuration change is needed.
 | `pull --no-sync` | Skip `claude-sync pull` (use what's already staged) |
 | `pull --no-sidebar` | Leave sidebar sections, pins and stars alone |
 | `pull --forge-orphans` | Create entries for transcripts that no session points at (see below) |
+| `pull --from-account A --to-account B` | Copy sessions into a different Claude account ([see below](#moving-to-a-different-account)) |
 | `status` | Show the local index, the staged index, the last pull, claude-sync's version and scope, and whether Claude.app is running |
 
 `launch.sh` passes `--config` from `APP_CONFIG`. To run the app directly:
@@ -80,6 +81,8 @@ uv run src/main.py pull --dry-run --config configs/development.yaml
 2. Run `pull` from Terminal.app, not from a terminal inside Claude.app.
 3. Start Claude.app.
 
+`pull` stops with an error if no staged account matches one on this Mac.
+
 ### Orphaned transcripts
 
 Transcripts with no index entry on either Mac are usually terminal CLI sessions, so they don't appear in the source's sidebar either and aren't added by default. `--forge-orphans` creates entries for them with the old tool's fixes:
@@ -88,6 +91,25 @@ Transcripts with no index entry on either Mac are usually terminal CLI sessions,
 - It skips transcripts with no messages.
 - It reads the working folder from the transcript.
 - It uses a stable `sessionId`, so running it again never adds a second entry.
+
+### Moving to a different account
+
+An ordinary `pull` only copies between Macs signed in to the same account. To copy Code tab sessions into a different account, name both accounts. `status` prints them as `<accountId>/<orgId>`:
+
+```bash
+./scripts/launch.sh pull --dry-run --from-account <oldAccountId>/<oldOrgId> --to-account <newAccountId>/<newOrgId>
+```
+
+> **Experimental.** This relies on undocumented app behaviour. It hasn't yet been confirmed that the app will open these sessions, or let you continue them, under another account. Try a few with `--only` first, and don't close the old account until you've checked the result.
+
+It copies the sessions, their titles and archived state, and the sidebar sections, pins and stars. It can't move claude.ai chats and projects, artifacts, account memory or connectors, because those are stored on Anthropic's servers.
+
+- Sign in to the new account and start one Code session first. The tool won't create the account's folder.
+- `--only <sessionId>` copies just that session and leaves the sidebar alone. Repeat it for more. The dry run lists the IDs.
+- The old account's sessions are never changed or deleted. `--mirror` and `--forge-orphans` aren't allowed.
+- Connector and cloud-environment settings saved in each session are reset, because they belong to the old account. Reconnect your connectors in the new one.
+- Before relying on it, check that the copied sessions open with their full history, that a new message gets a reply that uses the earlier context, and that they're still there after restarting the app.
+- Transcripts aren't in the tool's backup. If both accounts are used on one Mac they share the same transcript files, so continuing a session in one changes it in the other.
 
 ## Configuration
 
@@ -102,7 +124,7 @@ Transcripts with no index entry on either Mac are usually terminal CLI sessions,
 | `ClaudeSync.Binary` | `claude-sync` | claude-sync executable |
 | `ClaudeSync.RunSync` | `true` | Run claude-sync as part of push and pull |
 | `ClaudeSync.AutoResolveConflicts` | `true` | Run `claude-sync conflicts --keep remote` after pulling |
-| `Pull.Mirror` | `false` | Default for `--mirror` |
+| `Pull.Mirror` | `false` | Default for `--mirror`. Ignored when copying to a different account |
 | `Pull.SyncSidebar` | `true` | Merge sidebar sections, pins and stars |
 
 ## Safety and rollback
