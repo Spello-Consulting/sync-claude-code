@@ -18,8 +18,9 @@ from sc_foundation import SCCommon, SCConfigManager, SCLogger
 from claude_sync import ClaudeSync, ClaudeSyncError
 from config_schemas import ConfigSchema
 from export import MANIFEST_NAME, ExportError, stage
-from paths import AppPaths, expand, find_index_dirs
-from pull import PullError, PullOptions, PullReport, run_pull
+from index import Record, activity
+from paths import AppPaths, expand, find_index_dirs, is_valid_account_key, is_valid_session_id
+from pull import IndexResult, NotStagedError, PullError, PullOptions, PullReport, run_pull
 from version import VERSION
 
 CONFIG_FILE = "configs/development.yaml"
@@ -48,6 +49,42 @@ def _add_common(parser: argparse.ArgumentParser, suppress: bool) -> None:
     parser.add_argument("--homedir", metavar="PATH", default=default, help="Project home directory")
 
 
+def account_key(value: str) -> str:
+    """Check an ``--from-account`` or ``--to-account`` value.
+
+    Args:
+        value: The value given.
+
+    Returns:
+        The value unchanged.
+
+    Raises:
+        argparse.ArgumentTypeError: If it isn't ``<accountId>/<orgId>``.
+    """
+    if not is_valid_account_key(value):
+        msg = f"{value!r} isn't in the form <accountId>/<orgId>; run 'status' to see them"
+        raise argparse.ArgumentTypeError(msg)
+    return value
+
+
+def session_id(value: str) -> str:
+    """Check an ``--only`` value.
+
+    Args:
+        value: The value given.
+
+    Returns:
+        The value unchanged.
+
+    Raises:
+        argparse.ArgumentTypeError: If it isn't ``local_<uuid>``.
+    """
+    if not is_valid_session_id(value):
+        msg = f"{value!r} isn't in the form local_<uuid>; use --dry-run to list them"
+        raise argparse.ArgumentTypeError(msg)
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the command-line parser.
 
@@ -69,6 +106,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("--no-sync", action="store_true", help="Don't run claude-sync pull first")
     p_pull.add_argument("--no-sidebar", action="store_true", help="Don't merge sidebar sections, pins and stars")
     p_pull.add_argument("--forge-orphans", action="store_true", help="Create sidebar entries for transcripts that have none")
+    cross = p_pull.add_argument_group("moving to a different Claude account")
+    cross.add_argument("--from-account", metavar="ACCT/ORG", type=account_key, help="Staged account to copy sessions from")
+    cross.add_argument("--to-account", metavar="ACCT/ORG", type=account_key, help="Account on this machine to copy them into")
+    cross.add_argument(
+        "--only", metavar="SESSION_ID", type=session_id, action="append", default=[], help="Copy just this session (repeatable); leaves the sidebar alone"
+    )
     _add_common(p_pull, suppress=True)
 
     p_status = sub.add_parser("status", help="Show index, staging and claude-sync status")
@@ -215,12 +258,51 @@ def cmd_push(args: argparse.Namespace, config: SCConfigManager, logger: SCLogger
     return 0
 
 
-def _log_report(report: PullReport, dry_run: bool, log: Any) -> None:
+def _log_cross_account(r: IndexResult, dry_run: bool, log: Any) -> None:
+    """Print the details that only matter when moving to a different account.
+
+    A dry run lists every session with its ID, so that some can be picked for ``--only``.
+
+    Args:
+        r: The result for the target folder.
+        dry_run: Whether this was a dry run.
+        log: The logger's ``log_message``.
+    """
+    if r.reset_fields:
+        log(f"  {len(r.reset_fields)} sessions had connector or cloud settings from the old account; these are reset", "summary")
+    if r.source_account_cwds:
+        log(f"  {len(r.source_account_cwds)} sessions have a working folder named after the old account:", "warning")
+        for sid in r.source_account_cwds:
+            log(f"    {sid}  {str(r.plan.writes[sid].get('title', ''))[:70]}", "warning")
+    if not dry_run:
+        return
+    archived = set(r.plan.archived)
+    missing = set(r.missing_cwds)
+
+    def notes(sid: str, rec: Record) -> str:
+        found = [
+            ("archived", sid in archived),
+            ("renamed", rec.get("titleSource") == "user"),
+            ("several transcripts", bool(rec.get("priorCliSessionIds"))),
+            ("connectors", "remoteMcpServersConfig" in r.reset_fields.get(sid, [])),
+            ("folder missing", sid in missing),
+        ]
+        names = [name for name, applies in found if applies]
+        return f" [{', '.join(names)}]" if names else ""
+
+    log("  Sessions to write, most recently active first:", "summary")
+    for sid, rec in sorted(r.plan.writes.items(), key=lambda item: activity(item[1]), reverse=True):
+        day = datetime.fromtimestamp(activity(rec) / 1000, UTC).astimezone().strftime("%Y-%m-%d")
+        log(f"    {sid}  {day}  {str(rec.get('title', ''))[:60]}{notes(sid, rec)}", "summary")
+
+
+def _log_report(report: PullReport, dry_run: bool, cross_account: bool, log: Any) -> None:
     """Print what a pull did or would do.
 
     Args:
         report: The pull report.
         dry_run: Whether this was a dry run.
+        cross_account: Whether this pull copies sessions to a different account.
         log: The logger's ``log_message``.
     """
     for w in report.warnings:
@@ -243,6 +325,8 @@ def _log_report(report: PullReport, dry_run: bool, log: Any) -> None:
             log(f"  skipped {len(p.skipped_missing)} sessions whose transcript isn't on this machine yet; run claude-sync pull and retry", "warning")
         if r.missing_cwds:
             log(f"  {len(r.missing_cwds)} sessions point at a working folder that doesn't exist here", "warning")
+        if cross_account:
+            _log_cross_account(r, dry_run, log)
         for sid in p.added:
             rec = p.writes[sid]
             log(f"    + {str(rec.get('title', ''))[:70]}", "detailed")
@@ -272,18 +356,30 @@ def cmd_pull(args: argparse.Namespace, config: SCConfigManager, logger: SCLogger
         The process exit code.
     """
     log = logger.log_message
+    cross_account = args.from_account is not None or args.to_account is not None
+    mirror = args.mirror
+    if mirror is None:
+        # The configured default is for ordinary pulls; a cross-account pull never deletes.
+        mirror = not cross_account and config.get("Pull", "Mirror", default=False)
+    options = PullOptions(
+        dry_run=args.dry_run,
+        mirror=bool(mirror),
+        sync_sidebar=not args.no_sidebar and bool(config.get("Pull", "SyncSidebar", default=True)),
+        forge_orphans=args.forge_orphans,
+        from_account=args.from_account,
+        to_account=args.to_account,
+        only=frozenset(args.only),
+    )
+    problem = options.problem()
+    if problem is not None:
+        log(problem, "error")
+        return 1
+
     if claude_app_running():
         if not args.dry_run:
             log("Claude.app is running. Quit it (Cmd-Q) and run pull again from Terminal; it can overwrite the index when it quits.", "error")
             return 1
         log("Claude.app is running; fine for a dry run, but quit it before the real pull.", "warning")
-
-    options = PullOptions(
-        dry_run=args.dry_run,
-        mirror=bool(args.mirror if args.mirror is not None else config.get("Pull", "Mirror", default=False)),
-        sync_sidebar=not args.no_sidebar and bool(config.get("Pull", "SyncSidebar", default=True)),
-        forge_orphans=args.forge_orphans,
-    )
 
     run_sync = not args.dry_run and not args.no_sync and bool(config.get("ClaudeSync", "RunSync", default=True))
     if run_sync:
@@ -300,11 +396,14 @@ def cmd_pull(args: argparse.Namespace, config: SCConfigManager, logger: SCLogger
         report = run_pull(paths, options)
     except PullError as e:
         log(str(e), "error")
-        if not run_sync:
+        if isinstance(e, NotStagedError) and not run_sync:
             log("claude-sync pull wasn't run (dry run or --no-sync). Run 'claude-sync pull' first, then try again.", "summary")
         return 1
 
-    _log_report(report, args.dry_run, log)
+    _log_report(report, args.dry_run, cross_account, log)
+    if not report.results:
+        log("Nothing was pulled: no staged account matches one on this machine.", "error")
+        return 1
     if not report.has_changes:
         log("Already in sync; nothing to change.", "summary")
     elif args.dry_run:
